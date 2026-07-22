@@ -51,13 +51,53 @@ def setup_logging():
     return logging.getLogger("kev_updater")
 
 
+# Common system CA bundle locations, tried when the default SSL context has
+# no CAs loaded (Wazuh's embedded Python ships its own OpenSSL and may not
+# know the OS certificate store).
+CA_BUNDLE_CANDIDATES = (
+    "/etc/ssl/certs/ca-certificates.crt",   # Debian/Ubuntu
+    "/etc/pki/tls/certs/ca-bundle.crt",     # RHEL/CentOS/Amazon
+    "/etc/ssl/ca-bundle.pem",               # SUSE
+    "/etc/ssl/cert.pem",                    # Alpine/macOS
+)
+
+
+def build_ssl_context(log):
+    """Return an SSL context with a working CA store."""
+    # Explicit override wins (e.g. a corporate TLS-inspection proxy CA).
+    override = os.environ.get("KEV_CA_BUNDLE")
+    if override:
+        log.info("Using CA bundle from KEV_CA_BUNDLE: %s", override)
+        return ssl.create_default_context(cafile=override)
+
+    context = ssl.create_default_context()
+    if context.cert_store_stats().get("x509_ca", 0) > 0:
+        return context
+
+    # No system CAs found; try certifi (bundled with Wazuh's Python).
+    try:
+        import certifi
+        log.info("Default SSL context has no CAs; using certifi bundle")
+        return ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        pass
+
+    for path in CA_BUNDLE_CANDIDATES:
+        if path and os.path.isfile(path):
+            log.info("Default SSL context has no CAs; using bundle %s", path)
+            return ssl.create_default_context(cafile=path)
+
+    log.warning("No CA bundle found anywhere; TLS verification will likely fail")
+    return context
+
+
 def download_feed(log):
     """Fetch the KEV feed and return the parsed JSON document."""
     request = urllib.request.Request(
         KEV_FEED_URL,
         headers={"User-Agent": USER_AGENT, "Accept-Encoding": "gzip"},
     )
-    context = ssl.create_default_context()
+    context = build_ssl_context(log)
     with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT, context=context) as resp:
         raw = resp.read()
         if resp.headers.get("Content-Encoding") == "gzip":
