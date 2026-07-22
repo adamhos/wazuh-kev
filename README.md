@@ -77,6 +77,8 @@ information (agent id/name), and reference links (CISA KEV catalog, NVD).
 | `rules/kev_rules.xml` | `/var/ossec/etc/rules/` | Level 12/15 rules (IDs 100210–100212) |
 | `config/wazuh-kev.cron` | `/etc/cron.d/wazuh-kev` | 15-minute schedule |
 | `install.sh` | — | Installer (run as root on the manager) |
+| `dashboards/kev-dashboard.ndjson` | imported via the dashboard UI | "CISA KEV Exposure" dashboard (8 panels) |
+| `dashboards/generate_dashboard.py` | — | Regenerates the NDJSON after edits |
 | `test/run_sweeper_test.py` | — | Full local smoke test, no Wazuh required |
 
 ## Installation (Wazuh manager, 4.x)
@@ -113,19 +115,47 @@ configured in the manager's `ossec.conf`.
 **Cluster:** run the sweeper on one node only (the master) — it reads the
 cluster-wide inventory from the indexer, so one instance covers the fleet.
 
-### Dashboard view
+### Dashboard
 
-In the Wazuh dashboard, create an index pattern for `kev-findings`
-(*Dashboard Management → Index patterns*, time field `last_seen`). Useful
-starting points:
+The built-in Vulnerability Detection page can't be extended (it's hardcoded
+in the Wazuh app), so KEV metrics live on a companion dashboard built from
+the `kev-findings` index and the KEV alerts.
 
-- `status:active` — current KEV exposure across the fleet
-- `status:active AND kev.known_ransomware_campaign_use:Known` — ransomware-
-  linked exposure
-- `status:active AND kev.due_date < now` — findings past CISA's remediation
-  deadline
-- table of `agent.name`, `package.name`, `vulnerability.id`,
-  `kev.due_date`, `first_seen` — remediation worklist
+**Import the prebuilt dashboard** (run the sweeper at least once first, so
+the `kev-findings` index exists):
+
+1. Wazuh dashboard → *☰ → Dashboards Management → Saved objects → Import*,
+   select `dashboards/kev-dashboard.ndjson`, import.
+2. If prompted to resolve a missing index-pattern reference for the alert
+   panels, pick your existing `wazuh-alerts-*` index pattern.
+3. Open *☰ → Dashboards Management → Index patterns → kev-findings* and hit
+   the **refresh fields** icon (↻) so field types/formats load.
+4. Open *☰ → Dashboard → "CISA KEV Exposure"*.
+
+The dashboard contains:
+
+| Panel | Shows |
+|---|---|
+| KEV: Active findings | Count of current KEV-listed vulnerabilities fleet-wide |
+| KEV: Past CISA deadline | Active findings whose `kev.due_date` has passed |
+| KEV: Ransomware-linked | Active findings CISA ties to ransomware campaigns |
+| KEV: Remediation worklist | Table: agent / package / CVE / due date / first seen |
+| KEV: Exposure by asset | Which agents carry the most KEV findings |
+| KEV: Exposure by vendor/product | Donut of `kev.vendor_project` → `kev.product` |
+| KEV: New detections over time | Rule 100211 alert histogram from `wazuh-alerts-*` |
+| KEV: Active vs remediated | Finding status trend from `kev-findings` |
+
+Time-range note: `last_seen` refreshes every sweep, so "Last 24 hours"
+shows the full active picture; widen the range to bring remediated
+findings' history into the trend panels.
+
+**Building panels by hand instead:** create an index pattern for
+`kev-findings` (time field `last_seen`) and use Lucene queries such as
+`status:active`, `status:active AND kev.due_date:[* TO now]`, and
+`status:active AND kev.known_ransomware_campaign_use:Known` as panel
+filters. To change the prebuilt set, edit
+`dashboards/generate_dashboard.py` and re-run it, then re-import (existing
+objects are overwritten by id).
 
 ## Migrating from v1 (the integratord architecture)
 
@@ -211,6 +241,8 @@ sudo /var/ossec/framework/python/bin/python3 -c \
 |---|---|
 | `INDEXER_PASS not set` in `kev_sweeper.log` | Edit `/var/ossec/integrations/kev_sweeper.conf`. The KEV feed still refreshes while this is unresolved; only the sweep is skipped. |
 | TLS error talking to the indexer | Set `INDEXER_CA` to the CA that signed the indexer cert (usually `/etc/wazuh-indexer/certs/root-ca.pem`); `INDEXER_VERIFY=no` as a last resort. |
+| `IP address mismatch` / `hostname mismatch` from the indexer | The cert's SAN doesn't cover the address in `INDEXER_URL`. Check what it does cover with `openssl s_client -connect 127.0.0.1:9200 </dev/null 2>/dev/null \| openssl x509 -noout -subject -ext subjectAltName` and point `INDEXER_URL` at a listed name/IP (deployment certs often carry only the node's configured IP, not 127.0.0.1). If the indexer ends up addressed via a public IP, make sure 9200 is firewalled. |
+| One CVE alerts once per affected package | By design — findings are keyed `agent:CVE:package` for per-package remediation tracking. `wazuh-maild` batches near-simultaneous alerts into one email, so this doesn't multiply email volume. |
 | `CERTIFICATE_VERIFY_FAILED` fetching the feed | Wazuh's embedded Python can't find the OS trust store; the sweeper falls back to certifi/system bundles automatically and logs which it used. Behind a TLS-inspecting proxy, set `KEV_CA_BUNDLE=/path/to/proxy-ca.pem` in the cron environment. |
 | Vulnerability in inventory but no alert after a sweep | Is the CVE in KEV? (see check above) Was it already alerted? (`kev_sweeper_state.json` — delete to re-alert everything) |
 | `wazuh-logtest` gives rule 23501 instead of 100211+ | The event contains a top-level `vulnerability` field — that namespace belongs to the stock ruleset. v2 events use `original_vulnerability`; check you pasted the v2 sample / are running the v2 script. |
