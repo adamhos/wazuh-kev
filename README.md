@@ -1,278 +1,236 @@
-# Wazuh CISA KEV Integration
+# Wazuh CISA KEV Integration (v2 — sweep-driven)
 
-Enriches Wazuh Vulnerability Detection alerts with the [CISA Known Exploited
-Vulnerabilities (KEV) catalog](https://www.cisa.gov/known-exploited-vulnerabilities-catalog).
-When a detected CVE is one that CISA has confirmed is being exploited in the
-wild, the integration raises a **Level 15 (Critical)** alert with full KEV
-metadata, so actively-exploited vulnerabilities surface above the noise of
-routine Level 7 detections.
+Detects when any vulnerability in your Wazuh fleet is listed in the
+[CISA Known Exploited Vulnerabilities (KEV) catalog](https://www.cisa.gov/known-exploited-vulnerabilities-catalog)
+and raises a **Level 15 (Critical)** alert with full KEV metadata, plus a
+live KEV-enriched inventory index for dashboards. Actively-exploited
+vulnerabilities surface above the noise of routine detections.
 
-Tested on Wazuh 4.14 (manager) with Ubuntu 24.04 agents.
+Tested on Wazuh 4.14 (manager + indexer) with Ubuntu 24.04 agents.
+
+## Why sweep-driven (v2) instead of alert-driven (v1)
+
+v1 hooked `wazuh-integratord` to enrich Vulnerability Detection alerts in
+"real time". In practice, on Wazuh 4.8+ that path is blind to three things:
+
+- vulnerabilities recorded during the **baseline scan** (no alert is ever
+  generated for them),
+- package changes picked up by **agent-restart resyncs** (inventory updates
+  silently, no alert),
+- CVEs **added to the KEV catalog after** the vulnerability was detected —
+  CISA regularly lists years-old CVEs.
+
+And its latency was dominated by the syscollector scan interval anyway, so
+"real time" bought fragility without speed. v2 instead treats the
+`wazuh-states-vulnerabilities` index — the Vulnerability Detection module's
+source of truth, updated in *every* scan mode — as the thing to watch.
 
 ## How it works
 
 ```
-02:00 UTC daily                        real time
-┌──────────────────┐          ┌─────────────────────────┐
-│ cron: kev_updater│          │ Vulnerability Detection │
-│ downloads CISA   │          │ alert (rule 2350x)      │
-│ KEV JSON feed    │          └───────────┬─────────────┘
-└────────┬─────────┘                      │ wazuh-integratord
-         ▼                                ▼
-  /var/ossec/integrations/       ┌─────────────────────┐
-  kev_db.json  ◄─────────────────│ custom-kev.py       │
-  (CVE-keyed lookup DB)          │ CVE in KEV catalog? │
-                                 └───────────┬─────────┘
-                                     match   │ analysisd queue socket
-                                             ▼
-                                 ┌─────────────────────────┐
-                                 │ Rule 100211: Level 15   │
-                                 │ CRITICAL enriched alert │
-                                 └─────────────────────────┘
+ every 15 min (cron)
+┌─────────────────────────────────────────────────────────────┐
+│ kev_sweeper.py                                              │
+│                                                             │
+│  1 FEED    conditional GET of CISA KEV feed ──► kev_db.json │
+│  2 SWEEP   query wazuh-states-vulnerabilities-*             │
+│            for all ~1,700 KEV CVEs (server-side filter)     │
+│  3 ALERT   NEW findings ──► analysisd queue socket          │
+│                └► rules 100210-100212 ──► Level 15 alert,   │
+│                   alerts.json, email, dashboard             │
+│  4 ENRICH  ALL findings upserted ──► kev-findings index     │
+│            (remediated ones kept, flagged)                  │
+└─────────────────────────────────────────────────────────────┘
 ```
 
-1. **Daily KEV feed updates** — `kev_updater.py` downloads CISA's KEV JSON
-   feed every day at 02:00 UTC (cron) and writes an atomic, CVE-keyed lookup
-   database to `/var/ossec/integrations/kev_db.json`. A failed or truncated
-   download never clobbers the existing database.
-2. **Real-time enrichment** — `custom-kev.py` is invoked by
-   `wazuh-integratord` for every `vulnerability-detector` alert. It extracts
-   the CVE (handles both the legacy `vulnerability.cve` and the 4.8+
-   `vulnerability.id` field names) and checks the local database — a dict
-   lookup, no network calls in the alert path. Remediation events
-   ("solved" alerts from package upgrades/removals) and its own enriched
-   alerts are ignored.
-3. **Critical alert generation** — on a match, an enriched event is injected
-   back into `analysisd`, where rule **100211** fires at **Level 15** (and
-   **100212** additionally tags CVEs CISA links to known ransomware
-   campaigns). The alert contains:
-   - the original vulnerability data (CVE, severity, CVSS, package),
-   - KEV metadata (vendor, product, date added, CISA remediation due date,
-     required action, ransomware-campaign use),
-   - asset information (agent id, name, IP),
-   - reference links (CISA KEV catalog, NVD).
+One script, one cron entry, one state file:
+
+1. **Feed sync** — refreshes the local KEV database only when CISA's feed
+   actually changed (ETag / If-Modified-Since; most runs are a cheap 304).
+   A failed or truncated download never disturbs the existing database.
+2. **Sweep** — asks the indexer which KEV-listed CVEs exist on which agents.
+   The terms filter runs server-side, so only real matches cross the wire.
+3. **Alerting** — each **new** finding (`agent:CVE:package`) is injected
+   into `analysisd`, where rule **100211** fires at **Level 15** (rule
+   **100212** additionally tags CVEs CISA links to ransomware campaigns).
+   Findings alert once; if a finding is remediated and later reappears, it
+   alerts again. Alert latency is at most one sweep interval (15 min) after
+   the vulnerability reaches the inventory.
+4. **Enrichment index** — every active finding is upserted into
+   `kev-findings` (deterministic `_id`, so re-runs are idempotent) with
+   agent, package, vulnerability, and KEV metadata plus
+   `first_seen`/`last_seen`; remediated findings are flagged
+   `status: remediated` with `remediated_at`, giving you a KEV posture
+   history, not just a point-in-time view.
+
+The enriched alert carries: the original vulnerability data (CVE, severity,
+CVSS score, package), KEV metadata (vendor, product, date added, CISA
+remediation due date, required action, ransomware-campaign use), asset
+information (agent id/name), and reference links (CISA KEV catalog, NVD).
 
 ## Files
 
 | File | Installs to | Purpose |
 |---|---|---|
-| `kev_updater.py` | `/var/ossec/integrations/` | Daily KEV feed downloader |
-| `custom-kev` | `/var/ossec/integrations/` | Wrapper run by integratord |
-| `custom-kev.py` | `/var/ossec/integrations/` | Enrichment logic |
+| `kev_sweeper.py` | `/var/ossec/integrations/` | The whole engine (feed + sweep + alert + enrich) |
+| `config/kev_sweeper.conf.template` | `/var/ossec/integrations/kev_sweeper.conf` | Indexer credentials & settings |
 | `rules/kev_rules.xml` | `/var/ossec/etc/rules/` | Level 12/15 rules (IDs 100210–100212) |
-| `config/ossec.conf.snippet.xml` | manual merge into `ossec.conf` | Integration hook |
-| `config/wazuh-kev.cron` | `/etc/cron.d/wazuh-kev` | 02:00 UTC schedule |
+| `config/wazuh-kev.cron` | `/etc/cron.d/wazuh-kev` | 15-minute schedule |
 | `install.sh` | — | Installer (run as root on the manager) |
-| `test/run_local_test.py` | — | Local smoke test, no Wazuh required |
-| `test/sample_vd_alert.json` | — | Sample detector alert for manual tests |
+| `test/run_sweeper_test.py` | — | Full local smoke test, no Wazuh required |
 
 ## Installation (Wazuh manager, 4.x)
 
 ```bash
 sudo ./install.sh
+sudo systemctl restart wazuh-manager          # loads the rules
+sudo vi /var/ossec/integrations/kev_sweeper.conf   # set INDEXER_PASS at minimum
+sudo /var/ossec/framework/python/bin/python3 /var/ossec/integrations/kev_sweeper.py
+sudo tail -5 /var/ossec/logs/kev_sweeper.log
 ```
 
-Then merge `config/ossec.conf.snippet.xml` into `<ossec_config>` in
-`/var/ossec/etc/ossec.conf`:
+No `ossec.conf` changes are needed — v2 does not use integratord.
 
-```xml
-<integration>
-  <name>custom-kev</name>
-  <group>vulnerability-detector</group>
-  <alert_format>json</alert_format>
-</integration>
-```
+The config template documents all options. Notes:
 
-and restart the manager:
+- Prefer a **read-only indexer user** scoped to
+  `wazuh-states-vulnerabilities-*` (read) and `kev-findings` (write) over
+  admin.
+- TLS to the indexer: if `INDEXER_CA` is unset the sweeper tries
+  `/etc/wazuh-indexer/certs/root-ca.pem`, `/etc/filebeat/certs/root-ca.pem`,
+  then the system store. `INDEXER_VERIFY=no` exists as a last resort.
+- Set `FINDINGS_INDEX=` (empty) to disable the enrichment index.
+
+**First run:** expect a burst of Level 15 alerts — that's the backlog of
+KEV-listed vulnerabilities already in your inventory being drained, not a
+malfunction. To rebuild from scratch later, delete
+`/var/ossec/integrations/kev_sweeper_state.json` and re-run.
+
+**Email:** Level 15 clears the default `email_alert_level` of 12, so alerts
+are mailed automatically as long as `<email_notification>` and SMTP are
+configured in the manager's `ossec.conf`.
+
+**Cluster:** run the sweeper on one node only (the master) — it reads the
+cluster-wide inventory from the indexer, so one instance covers the fleet.
+
+### Dashboard view
+
+In the Wazuh dashboard, create an index pattern for `kev-findings`
+(*Dashboard Management → Index patterns*, time field `last_seen`). Useful
+starting points:
+
+- `status:active` — current KEV exposure across the fleet
+- `status:active AND kev.known_ransomware_campaign_use:Known` — ransomware-
+  linked exposure
+- `status:active AND kev.due_date < now` — findings past CISA's remediation
+  deadline
+- table of `agent.name`, `package.name`, `vulnerability.id`,
+  `kev.due_date`, `first_seen` — remediation worklist
+
+## Migrating from v1 (the integratord architecture)
+
+`install.sh` removes the old `custom-kev*` and `kev_updater.py` files from
+`/var/ossec/integrations/` automatically. Two things it can't do for you:
 
 ```bash
+# 1. Delete the v1 integration block from /var/ossec/etc/ossec.conf:
+#      <integration><name>custom-kev</name>...</integration>
+# 2. Then restart (also loads the v2 rules):
 sudo systemctl restart wazuh-manager
 ```
 
-Confirm the integration loaded:
-
-```bash
-sudo grep -i integratord /var/ossec/logs/ossec.log | tail -5
-# expect: "Enabling integration for: 'custom-kev'."
-```
-
-**Email:** Level 15 clears the default `email_alert_level` of 12, so the
-enriched alerts are mailed automatically as long as
-`<email_notification>yes</email_notification>` and SMTP are configured in the
-manager's `ossec.conf`. No per-rule email option is needed.
-
-## Updating to a newer version of the scripts
-
-The scripts are stateless; only `kev_db.json` (regenerated daily) and the
-optional `custom-kev.debug` flag file live alongside them. To upgrade,
-reinstall the changed files and restart:
-
-```bash
-sudo install -o root -g wazuh -m 750 custom-kev      /var/ossec/integrations/custom-kev
-sudo install -o root -g wazuh -m 750 custom-kev.py   /var/ossec/integrations/custom-kev.py
-sudo install -o root -g wazuh -m 750 kev_updater.py  /var/ossec/integrations/kev_updater.py
-sudo install -o wazuh -g wazuh -m 660 rules/kev_rules.xml /var/ossec/etc/rules/kev_rules.xml
-sudo systemctl restart wazuh-manager     # required for rule changes; integratord
-                                         # re-reads the scripts on each alert, but a
-                                         # restart also refreshes its config safely
-```
-
-`install.sh` is idempotent and can be re-run instead — it will not overwrite
-your `ossec.conf` or an existing `kev_db.json` (a fresh feed download replaces
-the database atomically).
-
-**Wazuh upgrades:** files under `/var/ossec/integrations/` and
-`/var/ossec/etc/rules/` are preserved across Wazuh package upgrades, but
-verify after major version jumps that (a) rule IDs 100210–100219 still don't
-collide with the shipped ruleset and (b) the `<integration>` block survived in
-`ossec.conf`.
+The v1 alert-dedup state is migrated automatically: findings the old
+sweeper already alerted on will not re-alert. v1's rules file is replaced
+in-place (same path, same rule IDs); the injected field changed from
+`integration: custom-kev` to `integration: kev`, so don't mix v1 rules with
+the v2 script or vice versa.
 
 ## Testing
 
-Work up this ladder — each step exercises one more layer of the pipeline.
-
-### 1. Local smoke test (no Wazuh needed)
+### 1. Local smoke test (any machine with Python 3)
 
 ```bash
-python3 test/run_local_test.py
+python3 test/run_sweeper_test.py
 ```
 
-Runs `custom-kev.py` against `test/sample_vd_alert.json` with a fake KEV
-database and a mock analysisd socket; verifies the enriched event.
+Mocks the CISA feed (including conditional-GET/304), the indexer (scroll
+search, bulk upserts), and the analysisd socket; verifies feed sync,
+alerting, once-per-finding dedup, v1-state migration, and remediation
+flagging.
 
-### 2. Rules only — `wazuh-logtest`
+### 2. Rules — `wazuh-logtest`
 
 ```bash
 sudo /var/ossec/bin/wazuh-logtest
 ```
 
-Paste this line (note the field is `original_vulnerability`, not
-`vulnerability` — see [Design notes](#design-notes)):
+Paste (one line):
 
 ```json
-{"integration":"custom-kev","kev":{"cve":"CVE-2021-44228","vendor_project":"Apache","product":"Log4j2","date_added":"2021-12-10","due_date":"2021-12-24","known_ransomware_campaign_use":"Known","required_action":"Apply updates per vendor instructions."},"asset":{"agent_id":"007","agent_name":"web-prod-01","agent_ip":"10.20.30.41"},"original_vulnerability":{"cve":"CVE-2021-44228"}}
+{"integration":"kev","kev":{"cve":"CVE-2021-44228","vendor_project":"Apache","product":"Log4j2","date_added":"2021-12-10","due_date":"2021-12-24","known_ransomware_campaign_use":"Known","required_action":"Apply updates per vendor instructions."},"asset":{"agent_id":"007","agent_name":"web-prod-01"},"original_vulnerability":{"cve":"CVE-2021-44228"}}
 ```
 
-Expected: **rule 100212, level 15** (the ransomware escalation; a
-non-ransomware KEV CVE stops at 100211, also level 15). If you get rule 23501
-instead, you are running an old version of these files where the enriched
-event still used the `vulnerability.*` field namespace — upgrade.
+Expected: **rule 100212, level 15** (ransomware escalation; non-ransomware
+KEV CVEs stop at 100211, also level 15).
 
-### 3. Integration script → analysisd, on the manager
+### 3. End-to-end on the manager
+
+The sweep reads the inventory, so — unlike v1 — the test does **not**
+depend on alert-generation quirks (baseline scans and agent restarts are
+fine; anything visible in the dashboard's vulnerability inventory will be
+swept):
 
 ```bash
-sudo touch /var/ossec/integrations/custom-kev.debug     # verbose logging
-sudo /var/ossec/integrations/custom-kev /path/to/sample_vd_alert.json "" ""
-sudo tail -5 /var/ossec/logs/integrations.log           # "KEV MATCH: CVE-2021-44228 ..."
+# Agent: install a KEV-listed vulnerable package. On Ubuntu 24.04:
+sudo apt-get install -y --allow-downgrades inetutils-telnet=2:2.4-2ubuntu1.1
+sudo systemctl restart wazuh-agent      # fine in v2 - forces a quick scan
+
+# Manager: once it shows in the dashboard vulnerability inventory, sweep:
+sudo /var/ossec/framework/python/bin/python3 /var/ossec/integrations/kev_sweeper.py
+sudo tail -5 /var/ossec/logs/kev_sweeper.log
+# expect: "KEV MATCH: CVE-2026-24061 on agent <name> (... due 2026-02-16)"
 sudo tail /var/ossec/logs/alerts/alerts.json | grep '"id":"1002'
 ```
 
-This exercises script → socket → analysisd → rules for real; a level-15 alert
-(and email) should appear. If this works, everything downstream of
-integratord is good.
+The Level 15 alert (and email) should appear within seconds, and the
+finding shows up in the `kev-findings` index. Re-running the sweeper is
+silent (dedup). Remove/upgrade the package, wait for the inventory to
+update, sweep again: the finding flips to `status: remediated`.
 
-### 4. Organic end-to-end — a genuinely vulnerable agent
-
-This is the step with pitfalls. Three facts about the 4.8+ Vulnerability
-Detection module dictate the procedure:
-
-- **The test CVE must be in the KEV catalog.** Most CVEs — even Critical
-  9.8s — are not. Check first:
-  ```bash
-  sudo /var/ossec/framework/python/bin/python3 -c \
-    "import json; d=json.load(open('/var/ossec/integrations/kev_db.json')); \
-     print('CVE-2026-24061' in d['vulnerabilities'])"
-  ```
-  A known-good vector on Ubuntu 24.04: `inetutils-telnet 2:2.4-2ubuntu1.1`
-  carries **CVE-2026-24061** (GNU InetUtils, KEV since 2026-01-26).
-- **The baseline scan never alerts.** The first scan after enabling the
-  module (or enrolling an agent) populates the inventory silently. Only
-  *subsequent package changes* generate alerts.
-- **Restart-driven scans don't alert either.** A package change picked up
-  because you restarted the agent is processed as inventory resync — the
-  states index updates, but no alert is emitted, so integratord never runs.
-  The change must be caught by a *scheduled* syscollector scan while the
-  agent runs continuously.
-
-Procedure:
+Verify the CVE you're testing with is actually in KEV first:
 
 ```bash
-# Agent: shorten the syscollector interval for the test, restart once, settle
-sudo sed -i 's|<interval>1h</interval>|<interval>5m</interval>|' /var/ossec/etc/ossec.conf
-sudo systemctl restart wazuh-agent
-sleep 180
-
-# Manager: watch in two terminals
-sudo tail -f /var/ossec/logs/integrations.log
-sudo tail -f /var/ossec/logs/alerts/alerts.json | grep --line-buffered '"id":"1002'
-
-# Agent: install the vulnerable package and DO NOT restart the agent — wait ~6-7 min
-sudo apt-get install -y --allow-downgrades inetutils-telnet=2:2.4-2ubuntu1.1
+sudo /var/ossec/framework/python/bin/python3 -c \
+  "import json; d=json.load(open('/var/ossec/integrations/kev_db.json')); \
+   print('CVE-2026-24061' in d['vulnerabilities'])"
 ```
-
-Expected: stock 23505/23506 alerts, then `KEV MATCH: CVE-2026-24061 ...
-(due 2026-02-16)` in `integrations.log`, then rule **100211 level 15** in
-`alerts.json`, then the email. Non-KEV CVEs on the same package log
-`not in KEV catalog, skipping` — proof the trigger path ran.
-
-Cleanup: upgrade/remove the package (you'll see `reported as solved,
-skipping` — remediation events are deliberately not escalated), restore the
-`1h` interval, restart the agent, and:
-
-```bash
-sudo rm /var/ossec/integrations/custom-kev.debug
-```
-
-### Negative test
-
-Feed step 3 an alert whose CVE is not in KEV (edit the sample's CVE to e.g.
-`CVE-2020-99999`): expect `not in KEV catalog, skipping` in debug logs and no
-new alert.
 
 ## Troubleshooting
 
 | Symptom | Cause / fix |
 |---|---|
-| `CERTIFICATE_VERIFY_FAILED` from `kev_updater.py` | Wazuh's embedded Python ships its own OpenSSL and may not find the OS trust store. The updater handles this automatically (certifi → common system CA bundle paths) and logs which source it used. Behind a TLS-inspecting proxy, set `KEV_CA_BUNDLE=/path/to/proxy-ca.pem` on the cron line. |
-| Vulnerability in dashboard inventory but no KEV alert | The inventory (`wazuh-states-vulnerabilities` index) is not the alert stream. Check whether a 2350x alert exists in `alerts.json` — if not, the detection came from a baseline or restart-resync scan (see Testing step 4) and integratord was never invoked. |
-| No alerts at all for a package change | Change happened while the agent was stopped, or was picked up by a restart-forced scan. Let a scheduled syscollector scan catch it. |
-| `wazuh-logtest` matches rule 23501 instead of 100211 | Old script version emitting the `vulnerability.*` namespace — upgrade the scripts (see Design notes). |
-| Alert fires but no email | Check `<email_notification>` / SMTP settings in `ossec.conf`; level 15 exceeds the default `email_alert_level` of 12, so no per-rule config is needed. |
-| Nothing in `integrations.log` | Confirm `Enabling integration for: 'custom-kev'` appears in `ossec.log` after manager restart, and that the `<integration>` block is present in `ossec.conf`. Create `/var/ossec/integrations/custom-kev.debug` for verbose per-alert logging. |
+| `INDEXER_PASS not set` in `kev_sweeper.log` | Edit `/var/ossec/integrations/kev_sweeper.conf`. The KEV feed still refreshes while this is unresolved; only the sweep is skipped. |
+| TLS error talking to the indexer | Set `INDEXER_CA` to the CA that signed the indexer cert (usually `/etc/wazuh-indexer/certs/root-ca.pem`); `INDEXER_VERIFY=no` as a last resort. |
+| `CERTIFICATE_VERIFY_FAILED` fetching the feed | Wazuh's embedded Python can't find the OS trust store; the sweeper falls back to certifi/system bundles automatically and logs which it used. Behind a TLS-inspecting proxy, set `KEV_CA_BUNDLE=/path/to/proxy-ca.pem` in the cron environment. |
+| Vulnerability in inventory but no alert after a sweep | Is the CVE in KEV? (see check above) Was it already alerted? (`kev_sweeper_state.json` — delete to re-alert everything) |
+| `wazuh-logtest` gives rule 23501 instead of 100211+ | The event contains a top-level `vulnerability` field — that namespace belongs to the stock ruleset. v2 events use `original_vulnerability`; check you pasted the v2 sample / are running the v2 script. |
+| Alert fires but no email | `<email_notification>` / SMTP not configured in `ossec.conf`; level 15 exceeds the default threshold of 12, so nothing else is needed. |
+| Sweep finds 0 matches on a fleet with old packages | Confirm the inventory index name matches `INDEXER_INDEX` (default `wazuh-states-vulnerabilities-*`) and the vulnerability dashboard is populated at all. |
 
 ## Design notes
 
-- **Field namespace:** the enriched event carries the original detection data
-  under `original_vulnerability`, *not* `vulnerability` — the stock ruleset
-  owns the `vulnerability.*` fields (rule 23501 matches any JSON event with
-  `vulnerability.cve` and would capture the event before the KEV rules).
-- **Loop prevention:** the KEV rules group is `kev,cisa` and deliberately
-  does **not** include `vulnerability-detector`, otherwise the enriched
-  alerts would re-trigger the integration forever. The script also ignores
-  events whose `integration` field is `custom-kev` as a second guard.
-- **Remediation events:** "solved" alerts (package upgraded/removed) are
-  skipped so cleanups don't raise false criticals.
-- **Alert-path safety:** the integration only reads a local JSON file; the
-  CISA feed is never fetched during alert processing. A missing/corrupt
-  database logs an error and exits without blocking other integrations.
-- **Rule IDs** 100210–100219 are reserved here; change them in
-  `rules/kev_rules.xml` if your deployment already uses that range.
-- **Cluster:** install on the node(s) running `wazuh-integratord` — the
-  master, or every worker that generates alerts, in a multi-node cluster.
-- The KEV catalog updates a few times per week; daily refresh at 02:00 UTC is
-  well within CISA's cadence.
-
-## Known gaps
-
-The real-time path only sees vulnerabilities the moment Wazuh *alerts* on
-them. Two classes are invisible to it:
-
-1. Vulnerabilities that entered the inventory during a baseline or
-   restart-resync scan (no alert was ever generated).
-2. CVEs added to the KEV catalog *after* the vulnerability was detected —
-   CISA regularly lists years-old CVEs.
-
-Covering these requires a companion job that periodically sweeps the
-`wazuh-states-vulnerabilities` indexer index against the KEV database and
-injects matches through the same rules. Planned as a future addition
-(requires indexer credentials).
+- **Alert once per finding**, keyed `agent:CVE:package` in
+  `kev_sweeper_state.json`; remediation prunes the key so regressions
+  re-alert. The state file is the only mutable state — delete it to replay.
+- **Field namespace:** injected events use `original_vulnerability`, never
+  `vulnerability`, because the stock ruleset (rule 23501) captures any JSON
+  event with `vulnerability.cve` before custom rules run. The rules group
+  is `kev,cisa` — deliberately not `vulnerability-detector`.
+- **Rule IDs** 100210–100219 are reserved; adjust in `rules/kev_rules.xml`
+  if your deployment already uses that range.
+- **Failure isolation:** feed problems never break sweeping (last good
+  database is used); indexer problems never corrupt state (state saves only
+  after a successful sweep); enrichment-index problems don't block alerting
+  for the current run's new findings.
+- The KEV catalog updates a few times per week; the conditional GET makes
+  the 15-minute cadence essentially free between catalog releases.

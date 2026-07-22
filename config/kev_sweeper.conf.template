@@ -1,0 +1,28 @@
+# kev_sweeper.conf - configuration for the KEV sweep engine.
+# Install to /var/ossec/integrations/kev_sweeper.conf, mode 640 root:wazuh
+# (it contains credentials - keep it out of version control).
+
+# --- Wazuh indexer connection (required) ------------------------------------
+INDEXER_URL=https://127.0.0.1:9200
+INDEXER_USER=admin
+INDEXER_PASS=
+
+# CA that signed the indexer's TLS certificate. If left empty the sweeper
+# tries /etc/wazuh-indexer/certs/root-ca.pem, /etc/filebeat/certs/root-ca.pem,
+# then the system trust store.
+INDEXER_CA=
+
+# Last resort for self-signed setups without an available CA file.
+# INDEXER_VERIFY=no
+
+# --- Index settings ---------------------------------------------------------
+# Index pattern holding the Wazuh vulnerability inventory.
+INDEXER_INDEX=wazuh-states-vulnerabilities-*
+
+# Index the sweeper maintains with KEV-enriched findings for dashboards.
+# Set to an empty value to disable the enrichment index entirely.
+FINDINGS_INDEX=kev-findings
+
+# --- KEV feed ---------------------------------------------------------------
+# Override only for testing/mirrors; the default is CISA's official feed.
+# FEED_URL=https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json
