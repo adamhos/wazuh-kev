@@ -95,7 +95,7 @@ data.kev.vendor_project: Apache        data.kev.product: Log4j2
 data.kev.date_added: 2021-12-10       data.kev.due_date: 2021-12-24
 data.kev.known_ransomware_campaign_use: Known
 data.asset.agent_name: web-prod-01     data.asset.agent_ip: 10.20.30.41
-data.vulnerability.package.name: log4j-core (2.14.1)
+data.original_vulnerability.package.name: log4j-core (2.14.1)
 data.kev.references.nvd: https://nvd.nist.gov/vuln/detail/CVE-2021-44228
 data.kev.references.cisa_kev: https://www.cisa.gov/known-exploited-vulnerabilities-catalog
 ```

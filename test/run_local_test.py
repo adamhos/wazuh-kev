@@ -88,7 +88,8 @@ def main():
         assert event["kev"]["due_date"] == "2021-12-24"
         assert event["kev"]["known_ransomware_campaign_use"] == "Known"
         assert event["asset"]["agent_name"] == "web-prod-01"
-        assert event["vulnerability"]["package"]["name"] == "log4j-core"
+        assert event["original_vulnerability"]["package"]["name"] == "log4j-core"
+        assert "vulnerability" not in event  # must not collide with rules 23501+
         assert event["kev"]["references"]["nvd"].endswith("CVE-2021-44228")
 
         print(f"socket location : {location}")

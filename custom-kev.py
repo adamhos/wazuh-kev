@@ -104,7 +104,10 @@ def build_enriched_event(alert, cve, kev_entry, db_meta):
                 "nvd": f"https://nvd.nist.gov/vuln/detail/{cve}",
             },
         },
-        "vulnerability": {
+        # Named 'original_vulnerability' (not 'vulnerability') so the stock
+        # vulnerability-detector rules (23501+) don't capture this event
+        # before the custom KEV rules can match it.
+        "original_vulnerability": {
             "cve": cve,
             "title": vulnerability.get("title", ""),
             "severity": vulnerability.get("severity", ""),
@@ -171,6 +174,11 @@ def main():
     except (OSError, json.JSONDecodeError) as exc:
         log(f"ERROR: cannot read alert file {alert_path}: {exc}", force=True)
         return 3
+
+    # Never process our own enriched alerts (loop guard).
+    if alert.get("data", {}).get("integration") == "custom-kev":
+        log("Ignoring self-generated KEV alert")
+        return 0
 
     cve = extract_cve(alert)
     if not cve:

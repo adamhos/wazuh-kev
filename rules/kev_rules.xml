@@ -6,7 +6,12 @@
   Rule IDs 100210-100219 are reserved for this integration; adjust if they
   collide with existing custom rules in your deployment.
 -->
-<group name="vulnerability-detector,kev,cisa,">
+<!--
+  NOTE: this group deliberately does NOT include 'vulnerability-detector'.
+  The <integration> block triggers on that group, so tagging our own alerts
+  with it would feed them back into custom-kev in a loop.
+-->
+<group name="kev,cisa,">
 
   <!-- Base rule: any event injected by the custom-kev integration -->
   <rule id="100210" level="12">
