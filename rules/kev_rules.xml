@@ -1,22 +1,21 @@
 <!--
-  CISA KEV enrichment rules.
-  Install to /var/ossec/etc/rules/kev_rules.xml (or append the <group> to
-  /var/ossec/etc/rules/local_rules.xml), then restart wazuh-manager.
+  CISA KEV detection rules (sweep-driven architecture).
+  Install to /var/ossec/etc/rules/kev_rules.xml, then restart wazuh-manager.
 
+  Events are injected by kev_sweeper.py through the analysisd queue socket.
   Rule IDs 100210-100219 are reserved for this integration; adjust if they
   collide with existing custom rules in your deployment.
--->
-<!--
-  NOTE: this group deliberately does NOT include 'vulnerability-detector'.
-  The <integration> block triggers on that group, so tagging our own alerts
-  with it would feed them back into custom-kev in a loop.
+
+  NOTE: the group deliberately does NOT include 'vulnerability-detector'
+  and the injected events carry 'original_vulnerability' rather than
+  'vulnerability' - both avoid interference with the stock 2350x ruleset.
 -->
 <group name="kev,cisa,">
 
-  <!-- Base rule: any event injected by the custom-kev integration -->
+  <!-- Base rule: any event injected by the KEV sweeper -->
   <rule id="100210" level="12">
     <decoded_as>json</decoded_as>
-    <field name="integration">custom-kev</field>
+    <field name="integration">kev</field>
     <description>CISA KEV: actively exploited vulnerability detected on endpoint.</description>
     <options>no_full_log</options>
   </rule>

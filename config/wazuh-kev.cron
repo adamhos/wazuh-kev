@@ -1,6 +1,5 @@
 # /etc/cron.d/wazuh-kev
-# Refresh the local CISA KEV database daily at 02:00 UTC.
-# NOTE: cron uses the system timezone. If the manager is not on UTC, set
-# CRON_TZ (supported on modern cronie/vixie-cron) or adjust the hour.
-CRON_TZ=UTC
-0 2 * * * root /var/ossec/framework/python/bin/python3 /var/ossec/integrations/kev_updater.py >/dev/null 2>&1
+# KEV sweep engine: refreshes the CISA KEV feed when it changed (conditional
+# GET - cheap no-op most runs), sweeps the vulnerability inventory, alerts
+# new findings, and updates the kev-findings enrichment index.
+0,15,30,45 * * * * root /var/ossec/framework/python/bin/python3 /var/ossec/integrations/kev_sweeper.py >/dev/null 2>&1
