@@ -74,6 +74,7 @@ information (agent id/name), and reference links (CISA KEV catalog, NVD).
 |---|---|---|
 | `kev_sweeper.py` | `/var/ossec/integrations/` | The whole engine (feed + sweep + alert + enrich) |
 | `config/kev_sweeper.conf.template` | `/var/ossec/integrations/kev_sweeper.conf` | Indexer credentials & settings |
+| `config/kev_sweeper_ignore.conf.template` | `/var/ossec/integrations/kev_sweeper_ignore.conf` | Suppressions (false positives / accepted risk) |
 | `rules/kev_rules.xml` | `/var/ossec/etc/rules/` | Level 12/15 rules (IDs 100210–100212) |
 | `config/wazuh-kev.cron` | `/etc/cron.d/wazuh-kev` | 15-minute schedule |
 | `install.sh` | — | Installer (run as root on the manager) |
@@ -156,6 +157,45 @@ findings' history into the trend panels.
 filters. To change the prebuilt set, edit
 `dashboards/generate_dashboard.py` and re-run it, then re-import (existing
 objects are overwritten by id).
+
+## Suppressing false positives / accepted risk
+
+Before suppressing, verify it's actually a false positive — on Ubuntu the
+feed already accounts for backported fixes (source: Canonical Security
+Tracker), and the common "latest version still alerts" cases are real:
+lingering old kernel image packages (`apt autoremove --purge` after
+rebooting into the fixed kernel) and universe packages Canonical never
+fixes (remediation is removal). Compare the inventory doc's
+`scanner.condition` against `dpkg-query -W <package>`; genuine feed errors
+should be reported upstream (wazuh/wazuh GitHub issues).
+
+For confirmed FPs and accepted risk, add entries to
+`/var/ossec/integrations/kev_sweeper_ignore.conf` (installed from the
+template; changes apply on the next sweep, no restart):
+
+```
+<agent>:<CVE>[:<package>]   # reason
+```
+
+All three fields take shell-style wildcards (`*`, `?`); package omitted
+means every package for that CVE. Examples:
+
+```
+009:CVE-2026-31431:linux-image-6.8.0-71-generic  # old image installed, not running; purge scheduled
+009:CVE-2026-31431:linux-image-*                 # same, any lingering kernel image
+*:CVE-2022-22965:libspring-*                     # accepted fleet-wide: legacy spring, ticket OPS-123
+```
+
+Suppression records the decision instead of hiding the data:
+
+- suppressed findings don't alert, but appear in `kev-findings` as
+  `status: suppressed` with the `# reason` stored in `suppress_reason` —
+  the dashboard's `status:active` panels exclude them, the status-trend
+  panel shows them;
+- removing an entry re-activates the finding on the next sweep, and a
+  finding that never alerted while suppressed alerts at that point;
+- remediation tracking is unaffected — suppressed findings still flip to
+  `remediated` when they leave the inventory.
 
 ## Migrating from v1 (the integratord architecture)
 
@@ -244,7 +284,8 @@ sudo /var/ossec/framework/python/bin/python3 -c \
 | `IP address mismatch` / `hostname mismatch` from the indexer | The cert's SAN doesn't cover the address in `INDEXER_URL`. Check what it does cover with `openssl s_client -connect 127.0.0.1:9200 </dev/null 2>/dev/null \| openssl x509 -noout -subject -ext subjectAltName` and point `INDEXER_URL` at a listed name/IP (deployment certs often carry only the node's configured IP, not 127.0.0.1). If the indexer ends up addressed via a public IP, make sure 9200 is firewalled. |
 | One CVE alerts once per affected package | By design — findings are keyed `agent:CVE:package` for per-package remediation tracking. `wazuh-maild` batches near-simultaneous alerts into one email, so this doesn't multiply email volume. |
 | `CERTIFICATE_VERIFY_FAILED` fetching the feed | Wazuh's embedded Python can't find the OS trust store; the sweeper falls back to certifi/system bundles automatically and logs which it used. Behind a TLS-inspecting proxy, set `KEV_CA_BUNDLE=/path/to/proxy-ca.pem` in the cron environment. |
-| Vulnerability in inventory but no alert after a sweep | Is the CVE in KEV? (see check above) Was it already alerted? (`kev_sweeper_state.json` — delete to re-alert everything) |
+| Vulnerability in inventory but no alert after a sweep | Is the CVE in KEV? (see check above) Was it already alerted? (`kev_sweeper_state.json` — delete to re-alert everything) Is it suppressed? (check `kev_sweeper_ignore.conf` and the log's "Suppressed by allowlist" lines) |
+| Detection looks wrong (package is patched) | See "Suppressing false positives / accepted risk" — verify with `dpkg-query -W` vs the inventory doc's `scanner.condition` first; kernel packages usually mean an old image is still installed. |
 | `wazuh-logtest` gives rule 23501 instead of 100211+ | The event contains a top-level `vulnerability` field — that namespace belongs to the stock ruleset. v2 events use `original_vulnerability`; check you pasted the v2 sample / are running the v2 script. |
 | Alert fires but no email | `<email_notification>` / SMTP not configured in `ossec.conf`; level 15 exceeds the default threshold of 12, so nothing else is needed. |
 | Sweep finds 0 matches on a fleet with old packages | Confirm the inventory index name matches `INDEXER_INDEX` (default `wazuh-states-vulnerabilities-*`) and the vulnerability dashboard is populated at all. |

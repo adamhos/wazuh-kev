@@ -227,7 +227,35 @@ def main():
         assert list(state["findings"]) == ["009:CVE-2026-24061:inetutils-telnet"]
         print("run 3: remediated finding flagged in index, state pruned        OK")
 
-        print("\nPASS: sweep engine — feed sync, alerting, dedup, enrichment all good.")
+        # ---- run 4: log4j reappears but is allowlisted (wildcard package) ----
+        ignore_path = os.path.join(wazuh_dir, "integrations",
+                                   "kev_sweeper_ignore.conf")
+        with open(ignore_path, "w") as fh:
+            fh.write("# test suppressions\n"
+                     "007:CVE-2021-44228:log4j-*  # accepted risk OPS-123\n")
+        STATE["docs"] = [DOC_TELNET, DOC_LOG4J]
+        events = run_sweep(wazuh_dir, sock)
+        assert events == [], "suppressed finding must not alert"
+        docs = {a["index"]["_id"]: d for a, d in bulk_ops(STATE["bulk_bodies"][-1])
+                if "index" in a}
+        assert docs["007:CVE-2021-44228:log4j-core"]["status"] == "suppressed"
+        assert docs["007:CVE-2021-44228:log4j-core"]["suppress_reason"] == \
+            "accepted risk OPS-123"
+        assert docs["009:CVE-2026-24061:inetutils-telnet"]["status"] == "active"
+        print("run 4: allowlisted finding suppressed with reason, no alert     OK")
+
+        # ---- run 5: entry removed -> finding never alerted, alerts now ----
+        os.remove(ignore_path)
+        events = run_sweep(wazuh_dir, sock)
+        assert len(events) == 1 and events[0]["kev"]["cve"] == "CVE-2021-44228", \
+            "unsuppressed never-alerted finding must alert"
+        docs = {a["index"]["_id"]: d for a, d in bulk_ops(STATE["bulk_bodies"][-1])
+                if "index" in a}
+        assert docs["007:CVE-2021-44228:log4j-core"]["status"] == "active"
+        print("run 5: unsuppressed finding alerted late, back to active        OK")
+
+        print("\nPASS: sweep engine — feed sync, alerting, dedup, "
+              "enrichment, suppression all good.")
     server.shutdown()
     return 0
 

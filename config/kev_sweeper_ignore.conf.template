@@ -1,0 +1,22 @@
+# kev_sweeper_ignore.conf - KEV alert suppressions (false positives /
+# accepted risk). Install to /var/ossec/integrations/kev_sweeper_ignore.conf.
+# Changes take effect on the next sweep; no restart needed.
+#
+# One entry per line:
+#
+#     <agent>:<CVE>[:<package>]   # reason
+#
+# - All three fields accept shell-style wildcards (* and ?).
+# - Package omitted = every package for that CVE on that agent.
+# - The reason after '#' is REQUIRED by convention: it is stored on the
+#   finding in the kev-findings index (suppress_reason), so the dashboard
+#   shows accepted risk instead of hiding it.
+#
+# Suppressed findings do not alert and appear as status:suppressed in the
+# kev-findings index. Removing an entry re-activates the finding on the
+# next sweep - and if it never alerted while suppressed, it alerts then.
+#
+# Examples:
+#   009:CVE-2026-31431:linux-image-6.8.0-71-generic  # old kernel image installed but not running; purge scheduled
+#   009:CVE-2026-31431:linux-image-*                 # same, any lingering kernel image on agent 009
+#   *:CVE-2022-22965:libspring-*                     # accepted risk fleet-wide: legacy spring, removal ticket OPS-123

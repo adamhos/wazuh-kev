@@ -24,6 +24,10 @@ if [ ! -f "${WAZUH_DIR}/integrations/kev_sweeper.conf" ]; then
 else
     SWEEPER_CONF_NEW=0
 fi
+if [ ! -f "${WAZUH_DIR}/integrations/kev_sweeper_ignore.conf" ]; then
+    install -o root -g wazuh -m 640 "${SRC_DIR}/config/kev_sweeper_ignore.conf.template" \
+        "${WAZUH_DIR}/integrations/kev_sweeper_ignore.conf"
+fi
 
 echo "[2/4] Installing detection rules..."
 install -o wazuh -g wazuh -m 660 "${SRC_DIR}/rules/kev_rules.xml" "${WAZUH_DIR}/etc/rules/kev_rules.xml"

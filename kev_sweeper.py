@@ -34,6 +34,7 @@ Exit codes:
 """
 
 import base64
+import fnmatch
 import gzip
 import json
 import logging
@@ -49,6 +50,7 @@ from datetime import datetime, timezone
 WAZUH_DIR = os.environ.get("WAZUH_DIR", "/var/ossec")
 KEV_DB_PATH = os.path.join(WAZUH_DIR, "integrations", "kev_db.json")
 CONF_PATH = os.path.join(WAZUH_DIR, "integrations", "kev_sweeper.conf")
+IGNORE_PATH = os.path.join(WAZUH_DIR, "integrations", "kev_sweeper_ignore.conf")
 STATE_PATH = os.path.join(WAZUH_DIR, "integrations", "kev_sweeper_state.json")
 SOCKET_PATH = os.path.join(WAZUH_DIR, "queue", "sockets", "queue")
 LOG_PATH = os.path.join(WAZUH_DIR, "logs", "kev_sweeper.log")
@@ -94,6 +96,7 @@ FINDINGS_MAPPING = {
     "mappings": {
         "properties": {
             "status": {"type": "keyword"},
+            "suppress_reason": {"type": "text"},
             "first_seen": {"type": "date"},
             "last_seen": {"type": "date"},
             "remediated_at": {"type": "date"},
@@ -165,6 +168,59 @@ def load_conf(log):
         log.error("INDEXER_PASS not set in %s", CONF_PATH)
         return None
     return conf
+
+
+def load_allowlist(log):
+    """
+    Parse suppressions from kev_sweeper_ignore.conf.
+
+    One entry per line:  <agent>:<CVE>[:<package>]  # reason
+
+    Every field supports shell-style wildcards (*, ?) via fnmatch, so
+    entries range from a single finding on one agent to fleet-wide
+    patterns:
+        009:CVE-2026-31431:linux-image-*   # one agent, package glob
+        *:CVE-2022-22965                   # every agent, every package
+    Package omitted = every package for that CVE. The reason (after '#')
+    is stored on the suppressed finding in the findings index.
+    """
+    rules = []
+    if not os.path.isfile(IGNORE_PATH):
+        return rules
+    with open(IGNORE_PATH) as fh:
+        for lineno, line in enumerate(fh, 1):
+            entry, _, reason = line.partition("#")
+            entry = entry.strip()
+            if not entry:
+                continue
+            parts = [p.strip() for p in entry.split(":")]
+            cve_ok = len(parts) >= 2 and (
+                parts[1].upper().startswith("CVE-") or "*" in parts[1]
+            )
+            if len(parts) not in (2, 3) or not parts[0] or not cve_ok:
+                log.warning(
+                    "Ignoring malformed allowlist entry (line %d): %r "
+                    "(expected <agent>:<CVE>[:<package>])", lineno, entry,
+                )
+                continue
+            rules.append({
+                "agent": parts[0],
+                "cve": parts[1].upper(),
+                "package": parts[2] if len(parts) == 3 and parts[2] else "*",
+                "reason": reason.strip(),
+            })
+    if rules:
+        log.info("Loaded %d allowlist suppression(s)", len(rules))
+    return rules
+
+
+def match_allowlist(rules, agent_id, cve, package):
+    for rule in rules:
+        if fnmatch.fnmatch(agent_id, rule["agent"]) \
+                and fnmatch.fnmatch(cve, rule["cve"]) \
+                and fnmatch.fnmatch(package or "", rule["package"]):
+            return rule
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -464,7 +520,8 @@ def upsert_findings(conf, context, findings, remediated_keys, now_iso, db, log):
     for key, finding in findings.items():
         kev_entry = finding["kev_entry"]
         doc = {
-            "status": "active",
+            "status": "suppressed" if finding["suppressed"] else "active",
+            "suppress_reason": finding.get("suppress_reason", ""),
             "first_seen": finding["first_seen"],
             "last_seen": now_iso,
             "agent": finding["agent"],
@@ -523,17 +580,30 @@ def load_state():
     except (OSError, json.JSONDecodeError):
         return {}, []
     if "findings" in state:
-        return state["findings"], state.get("pending_remediated", [])
+        findings = {
+            # 'alerted' defaults True for entries written before the
+            # allowlist existed: presence in state implied alerted then.
+            k: {"first_seen": f.get("first_seen"),
+                "alerted": f.get("alerted", True),
+                "suppressed": f.get("suppressed", False)}
+            for k, f in state["findings"].items()
+        }
+        return findings, state.get("pending_remediated", [])
     # v1 format: {"alerted": {key: iso_ts}}
     return (
-        {k: {"first_seen": ts} for k, ts in state.get("alerted", {}).items()},
+        {k: {"first_seen": ts, "alerted": True, "suppressed": False}
+         for k, ts in state.get("alerted", {}).items()},
         [],
     )
 
 
 def save_state(findings, pending_remediated):
     write_atomic(STATE_PATH, {
-        "findings": {k: {"first_seen": f["first_seen"]} for k, f in findings.items()},
+        "findings": {
+            k: {"first_seen": f["first_seen"], "alerted": f["alerted"],
+                "suppressed": f["suppressed"]}
+            for k, f in findings.items()
+        },
         # Remediation flags not yet confirmed written to the findings index;
         # retried next run so an indexer hiccup can't lose them.
         "pending_remediated": pending_remediated,
@@ -558,6 +628,7 @@ def main():
         return 1
     kev_vulns = db.get("vulnerabilities", {})
 
+    allowlist = load_allowlist(log)
     context = indexer_ssl_context(conf, log)
     previous, pending = load_state()
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -573,6 +644,10 @@ def main():
             if not kev_entry or not agent.get("id"):
                 continue
             key = f"{agent.get('id')}:{cve}:{package.get('name', '')}"
+            prev = previous.get(key, {})
+            rule = match_allowlist(
+                allowlist, agent.get("id", ""), cve, package.get("name", "")
+            )
             findings[key] = {
                 "cve": cve,
                 "kev_entry": kev_entry,
@@ -583,15 +658,26 @@ def main():
                     "architecture": package.get("architecture", ""),
                 },
                 "vulnerability": doc.get("vulnerability", {}),
-                "first_seen": previous.get(key, {}).get("first_seen", now_iso),
+                "first_seen": prev.get("first_seen", now_iso),
+                "alerted": prev.get("alerted", False),
+                "suppressed": rule is not None,
+                "suppress_reason": rule["reason"] if rule else "",
             }
-            if key in previous:
-                continue  # already alerted
+            if rule:
+                if not prev.get("suppressed"):
+                    log.info(
+                        "Suppressed by allowlist: %s (%s)",
+                        key, rule["reason"] or "no reason given",
+                    )
+                continue
+            if findings[key]["alerted"]:
+                continue
             try:
                 send_event(build_event(findings[key], db))
             except OSError as exc:
                 log.error("Cannot write to analysisd socket: %s", exc)
                 return 2
+            findings[key]["alerted"] = True
             new_alerts += 1
             log.info(
                 "KEV MATCH: %s on agent %s (%s %s, KEV since %s, due %s)",
@@ -618,9 +704,11 @@ def main():
             log.error("Findings-index update failed (alerting unaffected): %s", exc)
             return 2
         save_state(findings, [])
+    suppressed = sum(1 for f in findings.values() if f["suppressed"])
     log.info(
-        "Sweep complete: %d active KEV findings, %d new alerts, %d newly remediated",
-        len(findings), new_alerts, len(remediated),
+        "Sweep complete: %d active KEV findings, %d suppressed, "
+        "%d new alerts, %d newly remediated",
+        len(findings) - suppressed, suppressed, new_alerts, len(remediated),
     )
     return 0
 
