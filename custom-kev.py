@@ -62,7 +62,8 @@ def extract_cve(alert):
     data = alert.get("data", {})
     vulnerability = data.get("vulnerability", {})
 
-    cve = vulnerability.get("cve") or data.get("cve")
+    # 4.7- alerts use vulnerability.cve; the 4.8+ schema uses vulnerability.id
+    cve = vulnerability.get("cve") or vulnerability.get("id") or data.get("cve")
     if not cve:
         # Fall back to scanning rule description / full_log for a CVE token.
         for candidate in (
@@ -183,6 +184,15 @@ def main():
     cve = extract_cve(alert)
     if not cve:
         log("No CVE found in alert, skipping")
+        return 0
+
+    # Don't escalate remediation events (package upgraded/removed).
+    status = str(
+        alert.get("data", {}).get("vulnerability", {}).get("status", "")
+    ).lower()
+    rule_desc = str(alert.get("rule", {}).get("description", "")).lower()
+    if status == "solved" or "solved" in rule_desc:
+        log(f"{cve} reported as solved, skipping")
         return 0
 
     try:
