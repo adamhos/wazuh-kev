@@ -1,0 +1,44 @@
+<!--
+  CISA KEV enrichment rules.
+  Install to /var/ossec/etc/rules/kev_rules.xml (or append the <group> to
+  /var/ossec/etc/rules/local_rules.xml), then restart wazuh-manager.
+
+  Rule IDs 100210-100219 are reserved for this integration; adjust if they
+  collide with existing custom rules in your deployment.
+-->
+<group name="vulnerability-detector,kev,cisa,">
+
+  <!-- Base rule: any event injected by the custom-kev integration -->
+  <rule id="100210" level="12">
+    <decoded_as>json</decoded_as>
+    <field name="integration">custom-kev</field>
+    <description>CISA KEV: actively exploited vulnerability detected on endpoint.</description>
+    <options>no_full_log</options>
+  </rule>
+
+  <!-- Critical: confirmed KEV match with CVE detail -->
+  <rule id="100211" level="15">
+    <if_sid>100210</if_sid>
+    <field name="kev.cve">\.+</field>
+    <description>CISA KEV CRITICAL: $(kev.cve) ($(kev.vendor_project) $(kev.product)) is in the CISA Known Exploited Vulnerabilities catalog. Affected asset: $(asset.agent_name). Remediation due: $(kev.due_date).</description>
+    <mitre>
+      <id>T1190</id>
+    </mitre>
+    <group>pci_dss_6.2,pci_dss_11.2,gdpr_IV_35.7.d,nist_800_53_RA.5,nist_800_53_SI.2,tsc_CC7.1,tsc_CC7.2,</group>
+    <options>no_full_log</options>
+  </rule>
+
+  <!-- Escalate further visibility when CISA ties the CVE to known ransomware campaigns -->
+  <rule id="100212" level="15">
+    <if_sid>100211</if_sid>
+    <field name="kev.known_ransomware_campaign_use">Known</field>
+    <description>CISA KEV CRITICAL (RANSOMWARE): $(kev.cve) on $(asset.agent_name) is used in known ransomware campaigns. Required action: $(kev.required_action)</description>
+    <mitre>
+      <id>T1190</id>
+      <id>T1486</id>
+    </mitre>
+    <group>ransomware,pci_dss_6.2,nist_800_53_SI.2,</group>
+    <options>no_full_log</options>
+  </rule>
+
+</group>
